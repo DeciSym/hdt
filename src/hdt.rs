@@ -648,21 +648,19 @@ impl Hdt {
         // bytes just mapped. Scanning the mapping, rather than the file,
         // costs no system calls.
         let layout = HdtLayout::scan(&mut std::io::Cursor::new(&hdt_mmap[..]))?;
-        let (cache, cache_file) = HybridCache::load_or_create(hdt_path, &layout)?;
+        // The cache comes with the map of the cache file it was decoded from,
+        // which holds that cache even if the file has been replaced on disk
+        // since. Every accessor that views the cache file shares this single
+        // Arc<Mmap>: the three rank indices, the op-index bitmap, and the
+        // op-index sequence.
+        let (cache, cache_mmap) = HybridCache::load_or_create(hdt_path, &layout)?;
         // A cache built just now was built from the file at `hdt_path`, which
         // may have been replaced since it was mapped, so check it here too.
         cache.check(&layout)?;
         let op_index_bitmap_offset = cache.op_index_bitmap_offset;
-
-        // Mmap the cache file once, through the handle the cache was read
-        // from, so the mapping holds that cache even if it has been replaced
-        // on disk since. Every accessor that views the cache file shares this
-        // single Arc<Mmap>: the three rank indices, the op-index bitmap, and
-        // the op-index sequence. Errors from here on that involve the cache
-        // file are cache errors, as the documentation of this function
-        // promises, so that callers can load the HDT file without it.
-        let cache_mmap: Arc<memmap2::Mmap> =
-            Arc::new(unsafe { memmap2::Mmap::map(&cache_file) }.map_err(HybridCacheError::Io)?);
+        // Errors from here on that involve the cache file are cache errors,
+        // as the documentation of this function promises, so that callers
+        // can load the HDT file without it.
 
         // Read header by walking a Cursor over the start of the HDT mmap.
         // We never need to seek the file again — every other section is
