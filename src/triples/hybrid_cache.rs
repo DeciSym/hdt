@@ -601,22 +601,25 @@ impl HybridCache {
     /// - `HybridCache`: The loaded/created cache
     /// - `u64`: File offset in the cache file where the OpIndex bitmap begins
     pub fn from_hdt_path(hdt_path: impl AsRef<Path>) -> HybridCacheResult<(Self, u64)> {
-        let (cache, _cache_file) = Self::load_or_create(hdt_path.as_ref())?;
+        let hdt_path = hdt_path.as_ref();
+        let (cache, _cache_file) = Self::load_or_create(hdt_path, &HdtLayout::scan_path(hdt_path)?)?;
         let op_index_bitmap_offset = cache.op_index_bitmap_offset;
         Ok((cache, op_index_bitmap_offset))
     }
 
-    /// [`Self::from_hdt_path`], but returns the open cache file in place of
-    /// the op-index offset (which is `op_index_bitmap_offset`). Mapping that
+    /// [`Self::from_hdt_path`], but checks the cache against `layout`, which
+    /// the caller has scanned from the HDT file, and returns the open cache
+    /// file in place of the op-index offset (which is
+    /// `op_index_bitmap_offset`). A caller that has mapped the HDT file can
+    /// scan the mapping, which costs no system calls. Mapping the returned
     /// file rather than opening the cache path again guarantees the mapping
     /// holds the cache that was checked, even if another process has since
     /// replaced it.
-    pub(crate) fn load_or_create(hdt_path: &Path) -> HybridCacheResult<(Self, File)> {
+    pub(crate) fn load_or_create(hdt_path: &Path, layout: &HdtLayout) -> HybridCacheResult<(Self, File)> {
         let canonical = canonical_hdt_path(hdt_path)?;
         let (lock_file, lock_path) = open_cache_lock_file(&canonical)?;
 
         let cache_path = Self::get_cache_path(hdt_path);
-        let layout = HdtLayout::scan_path(hdt_path)?;
 
         // Reader path: shared lock allows many concurrent loaders to share an
         // already-built cache without blocking each other.
@@ -626,7 +629,7 @@ impl HybridCache {
             source,
         })?;
 
-        match Self::open_checked(&cache_path, &layout) {
+        match Self::open_checked(&cache_path, layout) {
             Ok(Checked::Verified(cache, cache_file)) => {
                 debug!("Loaded cache successfully");
                 debug!("{cache:#?}");
@@ -654,9 +657,9 @@ impl HybridCache {
 
         // Re-check after acquiring the exclusive lock — another process may
         // have generated the cache while we were waiting.
-        let result = match Self::open_checked(&cache_path, &layout) {
+        let result = match Self::open_checked(&cache_path, layout) {
             Ok(Checked::Verified(cache, cache_file)) => Ok((*cache, cache_file)),
-            Ok(Checked::NoFingerprint(cache_file)) => Self::rebuild_or_keep(hdt_path, cache_file, &layout),
+            Ok(Checked::NoFingerprint(cache_file)) => Self::rebuild_or_keep(hdt_path, cache_file, layout),
             Err(_) => Self::write_cache(hdt_path),
         };
         unlock_cache_lock(&lock_file, &lock_path, "exclusive")?;
