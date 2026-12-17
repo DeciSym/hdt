@@ -11,6 +11,8 @@
 //!   - properties["order"]           (SPO=1, SOP=2, PSO=3, etc.)
 //!   - properties["numTriples"]      (total number of triples)
 //!   - properties["headerSize"]      (size of HDT header section in bytes)
+//!   - properties["hdtFingerprint"]  (fingerprint of the HDT file, see Validation; absent from caches
+//!                                    written before it was added)
 //! [Wavelet Y]                       (variable - bincode serialized QWaveletTree)
 //! [Bitmap Y Offset: u64]            (8 bytes - offset in HDT file where bitmap_y begins)
 //! [Bitmap Z Offset: u64]            (8 bytes - offset in HDT file where bitmap_z begins)
@@ -31,30 +33,48 @@
 //! - **File offsets only**: bitmap_y, bitmap_z - read directly from HDT file on-demand
 //! - **File offsets only**: sequence_z - metadata parsed during MmapSequence::from_mmap()
 //! - **Version 5 changes**: Use ControlInfo structure, moved order/numTriples/headerSize to properties
+//!
+//! ## Validation
+//! A cache is only valid for the HDT file it was built from, and nothing stops that file from being
+//! replaced while the cache stays behind. So every load scans the layout of the HDT file
+//! (`HdtLayout::scan`, a few small reads) and checks the cache against it: the section offsets,
+//! `order`, `numTriples`, `headerSize` and the fingerprint must all match. The fingerprint, a CRC-64
+//! over each section's preamble and stored CRC32, catches a file whose sections have the same sizes
+//! but different contents. A cache that doesn't match is rebuilt. A cache written before the
+//! fingerprint was added is rebuilt too where its directory is writable; elsewhere, such as on a
+//! read-only mount, it is used as long as its offsets match.
 
 use crate::containers::AdjList;
 use crate::containers::Bitmap;
 use crate::containers::ControlInfo;
 use crate::containers::Sequence;
 use crate::containers::bitmap_access::build_rank_index;
-use crate::header::Header;
+use crate::containers::vbyte::read_vbyte;
 use crate::triples::Order;
 use crate::triples::TriplesBitmap;
 use crate::triples::WT;
 use bytesize::ByteSize;
+use crc::Digest;
 use fs2::FileExt;
 use log::debug;
+use log::info;
 use log::warn;
 use qwt::mem_dbg::{MemSize, SizeFlags};
 use std::collections::hash_map::DefaultHasher;
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::hash::{Hash, Hasher};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 pub const CACHE_EXT: &str = "index.v5-rust-cache";
 const CACHE_FORMAT: &str = "<http://purl.org/HDT/hdt#cacheV5>";
+/// Cache property holding the fingerprint of the HDT file the cache was built from.
+const FINGERPRINT_KEY: &str = "hdtFingerprint";
+/// The CRC behind [`HdtLayout::fingerprint`].
+static FINGERPRINT_CRC: crc::Crc<u64> = crc::Crc::<u64>::new(&crc::CRC_64_XZ);
+/// The CRC that ends every section preamble.
+static PREAMBLE_CRC: crc::Crc<u8> = crc::Crc::<u8>::new(&crc::CRC_8_SMBUS);
 
 /// Typed error for everything that can go wrong when loading, validating,
 /// or generating a `HybridCache`. Replaces the previous `Box<dyn Error>`
@@ -112,6 +132,14 @@ pub enum HybridCacheError {
         #[source]
         source: std::io::Error,
     },
+    #[error("cache does not match its HDT file: {0}")]
+    Stale(String),
+    #[error("cannot write a cache file in {dir}")]
+    Unwritable {
+        dir: String,
+        #[source]
+        source: std::io::Error,
+    },
 }
 
 pub type HybridCacheResult<T> = core::result::Result<T, HybridCacheError>;
@@ -160,55 +188,280 @@ fn unlock_cache_lock(lock_file: &File, lock_path: &Path, mode: &'static str) -> 
     })
 }
 
+/// Where the sections of an HDT file begin, and a fingerprint of their contents.
+///
+/// [`HdtLayout::scan`] reads only control information, section preambles and the CRC32 that ends
+/// each dictionary and triples section, and seeks past everything else, so a scan takes a few small
+/// reads whatever the size of the file. The fingerprint is a CRC-64 over the preambles and CRC32s it
+/// reads: it changes when the contents of any section change, even if every size stays the same.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct HdtLayout {
+    header_size: u64,
+    order: Order,
+    num_triples: usize,
+    dictionary_offset: u64,
+    dict_shared_offset: u64,
+    dict_subjects_offset: u64,
+    dict_predicates_offset: u64,
+    dict_objects_offset: u64,
+    triples_offset: u64,
+    bitmap_y_offset: u64,
+    bitmap_z_offset: u64,
+    sequence_z_offset: u64,
+    fingerprint: u64,
+}
+
+impl HdtLayout {
+    /// Scans the HDT file that `reader` reads, from its start.
+    pub(crate) fn scan<R: BufRead + Seek>(reader: &mut R) -> HybridCacheResult<Self> {
+        let mut fingerprint = FINGERPRINT_CRC.digest();
+        reader.rewind()?;
+        ControlInfo::read(reader)?;
+        let header_size = skip_header(reader)?;
+        let dictionary_offset = reader.stream_position()?;
+        ControlInfo::read(reader)?;
+        let dict_shared_offset = reader.stream_position()?;
+        skip_dict_section(reader, &mut fingerprint)?;
+        let dict_subjects_offset = reader.stream_position()?;
+        skip_dict_section(reader, &mut fingerprint)?;
+        let dict_predicates_offset = reader.stream_position()?;
+        skip_dict_section(reader, &mut fingerprint)?;
+        let dict_objects_offset = reader.stream_position()?;
+        skip_dict_section(reader, &mut fingerprint)?;
+        let triples_offset = reader.stream_position()?;
+        let order = read_order(&ControlInfo::read(reader)?)?;
+        let bitmap_y_offset = reader.stream_position()?;
+        skip_bitmap(reader, &mut fingerprint)?;
+        let bitmap_z_offset = reader.stream_position()?;
+        skip_bitmap(reader, &mut fingerprint)?;
+        skip_sequence(reader, &mut fingerprint)?; // sequence_y
+        let sequence_z_offset = reader.stream_position()?;
+        let num_triples = skip_sequence(reader, &mut fingerprint)?;
+        Ok(Self {
+            header_size,
+            order,
+            num_triples,
+            dictionary_offset,
+            dict_shared_offset,
+            dict_subjects_offset,
+            dict_predicates_offset,
+            dict_objects_offset,
+            triples_offset,
+            bitmap_y_offset,
+            bitmap_z_offset,
+            sequence_z_offset,
+            fingerprint: fingerprint.finalize(),
+        })
+    }
+
+    /// Scans the HDT file at `path`.
+    fn scan_path(path: &Path) -> HybridCacheResult<Self> {
+        Self::scan(&mut BufReader::new(File::open(path)?))
+    }
+
+    /// The fingerprint as the cache stores it.
+    fn fingerprint_hex(&self) -> String {
+        format!("{:016x}", self.fingerprint)
+    }
+}
+
+/// Parses the `order` property of the triples section's control information.
+fn read_order(triples_ci: &ControlInfo) -> HybridCacheResult<Order> {
+    let order_value = triples_ci.get("order").ok_or(HybridCacheError::MissingProperty("order"))?;
+    let order_num = order_value
+        .parse::<u32>()
+        .map_err(|_| HybridCacheError::InvalidProperty { key: "order", value: order_value.clone() })?;
+    Order::try_from(order_num).map_err(|_| HybridCacheError::InvalidProperty { key: "order", value: order_value })
+}
+
+/// Advance the reader past the header section without parsing its N-Triples,
+/// returning the length of its data. Mirrors [`crate::header::Header::read`].
+fn skip_header<R: BufRead + Seek>(reader: &mut R) -> HybridCacheResult<u64> {
+    use crate::header::Error;
+    let header_ci = ControlInfo::read(reader)?;
+    let value = header_ci.get("length").ok_or(Error::MissingHeaderLength)?;
+    let length = value.parse::<u64>().map_err(|_| Error::InvalidHeaderLength(value))?;
+    seek_forward(reader, length)?;
+    Ok(length)
+}
+
 /// Advance the reader past a DictSectPFC section without allocating its
 /// packed data or computing its CRC32. Only the header bytes (preamble +
-/// 3 vbytes + CRC8) and the embedded Sequence header are parsed; the bulk
-/// data (packed strings + CRC32) is seeked past.
+/// 3 vbytes + CRC8), the embedded Sequence header and the CRC32s are read;
+/// the bulk data (packed strings) is seeked past. Mirrors
+/// [`crate::DictSectPFC::read`], and adds what it reads to `fingerprint`.
 ///
-/// This is used during cache generation: the cache writer needs the stream
-/// position of each section but never inspects the dictionary data itself.
-/// Skipping avoids allocating ~1.5 GB for the largest section and saves
-/// the CRC32 computation over that data.
-fn skip_dict_section<R: std::io::BufRead + std::io::Seek>(reader: &mut R) -> HybridCacheResult<()> {
-    use crate::containers::vbyte::read_vbyte;
-    use std::io::SeekFrom;
+/// The cache writer needs the stream position of each section but never
+/// inspects the dictionary data itself. Skipping avoids allocating ~1.5 GB
+/// for the largest section and saves the CRC32 computation over that data.
+fn skip_dict_section<R: BufRead + Seek>(reader: &mut R, fingerprint: &mut Digest<u64>) -> HybridCacheResult<()> {
+    use crate::dict_sect_pfc::Error;
 
     // [preamble: u8] [num_strings: vbyte] [packed_length: vbyte] [block_size: vbyte] [CRC8: u8]
-    let mut buf = [0u8];
-    reader.read_exact(&mut buf)?; // preamble
-    let _ = read_vbyte(reader)?; // num_strings
-    let (packed_length, _) = read_vbyte(reader)?; // packed_length — needed for seek
-    let _ = read_vbyte(reader)?; // block_size
-    reader.read_exact(&mut buf)?; // CRC8
+    let mut preamble = vec![read_u8(reader)?];
+    if preamble[0] != 2 {
+        return Err(Error::DictSectNotPfc(preamble[0]).into());
+    }
+    let (_num_strings, bytes) = read_vbyte(reader)?;
+    preamble.extend_from_slice(&bytes);
+    let (packed_length, bytes) = read_vbyte(reader)?;
+    preamble.extend_from_slice(&bytes);
+    let (_block_size, bytes) = read_vbyte(reader)?;
+    preamble.extend_from_slice(&bytes);
+    let (computed, stored) = read_preamble_crc8(reader, &preamble)?;
+    if computed != stored {
+        return Err(Error::InvalidCrc8Checksum(computed, stored).into());
+    }
+    fingerprint.update(&preamble);
 
     // [Sequence section: header + data + CRC32]
-    skip_sequence(reader)?;
+    skip_sequence(reader, fingerprint)?;
 
     // [packed_data: packed_length bytes] [CRC32: 4 bytes]
-    reader.seek(SeekFrom::Current(packed_length as i64 + 4))?;
+    skip_data(reader, packed_length as u64, fingerprint)?;
     Ok(())
 }
 
-/// Advance the reader past a Sequence section without reading its data.
-/// Parses the header to determine the data length, then seeks past data +
-/// CRC32.
-fn skip_sequence<R: std::io::BufRead + std::io::Seek>(reader: &mut R) -> HybridCacheResult<()> {
-    use crate::containers::vbyte::read_vbyte;
-    use std::io::SeekFrom;
+/// Advance the reader past a Sequence section without reading its data,
+/// returning its number of entries. Mirrors [`Sequence::read`], and adds the
+/// header and CRC32 it reads to `fingerprint`.
+fn skip_sequence<R: BufRead + Seek>(reader: &mut R, fingerprint: &mut Digest<u64>) -> HybridCacheResult<usize> {
+    use crate::containers::sequence::Error;
 
     // [type: u8] [bits_per_entry: u8] [entries: vbyte] [CRC8: u8]
-    let mut buf = [0u8];
-    reader.read_exact(&mut buf)?; // type
-    reader.read_exact(&mut buf)?; // bits_per_entry
-    let bits_per_entry = buf[0] as u64;
-    let (entries, _) = read_vbyte(reader)?; // entries
-    reader.read_exact(&mut buf)?; // CRC8
+    let mut preamble = vec![read_u8(reader)?];
+    if preamble[0] != 1 {
+        return Err(Error::UnsupportedSequenceType(preamble[0]).into());
+    }
+    let bits_per_entry = read_u8(reader)?;
+    preamble.push(bits_per_entry);
+    if bits_per_entry > 64 {
+        return Err(Error::EntrySizeTooLarge(bits_per_entry.into()).into());
+    }
+    let (entries, bytes) = read_vbyte(reader)?;
+    preamble.extend_from_slice(&bytes);
+    let (computed, stored) = read_preamble_crc8(reader, &preamble)?;
+    if computed != stored {
+        return Err(Error::InvalidCrc8Checksum(computed, stored).into());
+    }
+    fingerprint.update(&preamble);
 
     // Data is byte-aligned: ceil(entries * bits_per_entry / 8) bytes,
     // followed by a 4-byte CRC32 trailer.
-    let data_bytes = (entries as u64 * bits_per_entry).div_ceil(8);
-    reader.seek(SeekFrom::Current(data_bytes as i64 + 4))?;
+    let data_bits = (entries as u64)
+        .checked_mul(bits_per_entry.into())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "sequence length overflows u64"))?;
+    skip_data(reader, data_bits.div_ceil(8), fingerprint)?;
+    Ok(entries)
+}
+
+/// Advance the reader past a Bitmap section without reading its data.
+/// Mirrors [`Bitmap::read`], and adds the header and CRC32 it reads to
+/// `fingerprint`.
+fn skip_bitmap<R: BufRead + Seek>(reader: &mut R, fingerprint: &mut Digest<u64>) -> HybridCacheResult<()> {
+    use crate::containers::bitmap::Error;
+
+    // [type: u8] [num_bits: vbyte] [CRC8: u8]
+    let mut preamble = vec![read_u8(reader)?];
+    if preamble[0] != 1 {
+        return Err(Error::UnsupportedBitmapType(preamble[0]).into());
+    }
+    let (num_bits, bytes) = read_vbyte(reader)?;
+    preamble.extend_from_slice(&bytes);
+    let (computed, stored) = read_preamble_crc8(reader, &preamble)?;
+    if computed != stored {
+        return Err(Error::InvalidCrc8Checksum(computed, stored).into());
+    }
+    fingerprint.update(&preamble);
+
+    // Data is byte-aligned: ceil(num_bits / 8) bytes, followed by a 4-byte
+    // CRC32 trailer.
+    skip_data(reader, (num_bits as u64).div_ceil(8), fingerprint)?;
     Ok(())
+}
+
+fn read_u8<R: Read>(reader: &mut R) -> std::io::Result<u8> {
+    let mut byte = [0u8];
+    reader.read_exact(&mut byte)?;
+    Ok(byte[0])
+}
+
+/// Reads the CRC8 that ends a section preamble, returning it after the one
+/// computed over `preamble`.
+fn read_preamble_crc8<R: Read>(reader: &mut R, preamble: &[u8]) -> std::io::Result<(u8, u8)> {
+    Ok((PREAMBLE_CRC.checksum(preamble), read_u8(reader)?))
+}
+
+/// Seeks past `len` bytes of section data, then reads the CRC32 that ends
+/// the section into `fingerprint`.
+fn skip_data<R: BufRead + Seek>(reader: &mut R, len: u64, fingerprint: &mut Digest<u64>) -> std::io::Result<()> {
+    seek_forward(reader, len)?;
+    let mut crc32 = [0u8; 4];
+    reader.read_exact(&mut crc32)?;
+    fingerprint.update(&crc32);
+    Ok(())
+}
+
+fn seek_forward<R: Seek>(reader: &mut R, len: u64) -> std::io::Result<()> {
+    let len = i64::try_from(len).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "section length does not fit in an i64")
+    })?;
+    reader.seek_relative(len)
+}
+
+/// Fails unless `control_info` heads a cache in the format this version writes.
+fn check_kind(control_info: &ControlInfo) -> HybridCacheResult<()> {
+    use crate::containers::ControlType;
+
+    // Verify it's an Index type
+    if control_info.control_type != ControlType::Index {
+        return Err(HybridCacheError::InvalidControlType { found: control_info.control_type });
+    }
+
+    // Verify format
+    if control_info.format != CACHE_FORMAT {
+        return Err(HybridCacheError::UnsupportedFormat {
+            expected: CACHE_FORMAT.to_owned(),
+            found: control_info.format.clone(),
+        });
+    }
+    Ok(())
+}
+
+/// Checks a cache's control information against the layout of the HDT file it
+/// sits next to. Returns whether it holds a fingerprint: a cache written before
+/// fingerprints were added can only be checked against the layout.
+fn check_control_info(control_info: &ControlInfo, layout: &HdtLayout) -> HybridCacheResult<bool> {
+    check_kind(control_info)?;
+    let expected = [
+        ("order", (layout.order.clone() as u8).to_string()),
+        ("numTriples", layout.num_triples.to_string()),
+        ("headerSize", layout.header_size.to_string()),
+    ];
+    for (key, value) in expected {
+        let found = control_info.properties.get(key).ok_or(HybridCacheError::MissingProperty(key))?;
+        if *found != value {
+            return Err(stale(key, found, value));
+        }
+    }
+    match control_info.properties.get(FINGERPRINT_KEY) {
+        None => Ok(false),
+        Some(found) if *found == layout.fingerprint_hex() => Ok(true),
+        Some(found) => Err(stale(FINGERPRINT_KEY, found, layout.fingerprint_hex())),
+    }
+}
+
+fn stale(what: &str, cached: impl fmt::Display, actual: impl fmt::Display) -> HybridCacheError {
+    HybridCacheError::Stale(format!("{what} is {cached} in the cache but {actual} in the HDT file"))
+}
+
+/// What [`HybridCache::open_checked`] found.
+enum Checked {
+    /// A cache that matches its HDT file, fingerprint included, and the file it was read from.
+    Verified(Box<HybridCache>, File),
+    /// A cache written before fingerprints were added, whose control information matches the HDT
+    /// file. It has not been read in full, so its offsets are still unchecked.
+    NoFingerprint(File),
 }
 
 /// Cached structures for HybridTripleAccess
@@ -291,20 +544,47 @@ impl HybridCache {
         let value = self.control_info.get("headerSize").ok_or(HybridCacheError::MissingProperty("headerSize"))?;
         value.parse::<u64>().map_err(|_| HybridCacheError::InvalidProperty { key: "headerSize", value })
     }
+
+    /// Checks that this cache belongs to the HDT file `layout` was scanned
+    /// from, as described in the module docs. A cache without a fingerprint
+    /// passes if everything else matches.
+    pub(crate) fn check(&self, layout: &HdtLayout) -> HybridCacheResult<()> {
+        check_control_info(&self.control_info, layout)?;
+        let offsets = [
+            ("dictionary offset", self.dictionary_offset, layout.dictionary_offset),
+            ("shared dictionary offset", self.dict_shared_offset, layout.dict_shared_offset),
+            ("subjects dictionary offset", self.dict_subjects_offset, layout.dict_subjects_offset),
+            ("predicates dictionary offset", self.dict_predicates_offset, layout.dict_predicates_offset),
+            ("objects dictionary offset", self.dict_objects_offset, layout.dict_objects_offset),
+            ("triples offset", self.triples_offset, layout.triples_offset),
+            ("bitmap_y offset", self.bitmap_y_offset, layout.bitmap_y_offset),
+            ("bitmap_z offset", self.bitmap_z_offset, layout.bitmap_z_offset),
+            ("sequence_z offset", self.sequence_z_offset, layout.sequence_z_offset),
+        ];
+        for (what, cached, actual) in offsets {
+            if cached != actual {
+                return Err(stale(what, cached, actual));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl HybridCache {
     /// Smart constructor: Load cache if exists, otherwise create it.
+    ///
+    /// An existing cache is only used if it belongs to the HDT file, as
+    /// described in the module docs; one that doesn't is rebuilt.
     ///
     /// Uses a cross-process advisory file lock keyed on the canonical HDT
     /// path so that concurrent loaders never duplicate cache generation work
     /// and never observe a half-written cache file. The lock pattern is:
     ///
     /// 1. Acquire a shared lock and try to read an existing cache.
-    /// 2. If the cache exists and parses, return it (shared lock allows
-    ///    multiple concurrent readers).
+    /// 2. If the cache exists, parses and matches the HDT file, return it
+    ///    (shared lock allows multiple concurrent readers).
     /// 3. Otherwise upgrade to an exclusive lock, re-check the cache, and
-    ///    only generate if it is still missing or unreadable.
+    ///    only generate if it is still missing, unreadable or stale.
     /// 4. The writer always emits to a temporary file first and atomically
     ///    renames it into place, so readers either see the previous cache
     ///    or the next one — never a partial file.
@@ -321,11 +601,22 @@ impl HybridCache {
     /// - `HybridCache`: The loaded/created cache
     /// - `u64`: File offset in the cache file where the OpIndex bitmap begins
     pub fn from_hdt_path(hdt_path: impl AsRef<Path>) -> HybridCacheResult<(Self, u64)> {
-        let hdt_path = hdt_path.as_ref();
+        let (cache, _cache_file) = Self::load_or_create(hdt_path.as_ref())?;
+        let op_index_bitmap_offset = cache.op_index_bitmap_offset;
+        Ok((cache, op_index_bitmap_offset))
+    }
+
+    /// [`Self::from_hdt_path`], but returns the open cache file in place of
+    /// the op-index offset (which is `op_index_bitmap_offset`). Mapping that
+    /// file rather than opening the cache path again guarantees the mapping
+    /// holds the cache that was checked, even if another process has since
+    /// replaced it.
+    pub(crate) fn load_or_create(hdt_path: &Path) -> HybridCacheResult<(Self, File)> {
         let canonical = canonical_hdt_path(hdt_path)?;
         let (lock_file, lock_path) = open_cache_lock_file(&canonical)?;
 
         let cache_path = Self::get_cache_path(hdt_path);
+        let layout = HdtLayout::scan_path(hdt_path)?;
 
         // Reader path: shared lock allows many concurrent loaders to share an
         // already-built cache without blocking each other.
@@ -335,22 +626,20 @@ impl HybridCache {
             source,
         })?;
 
-        if cache_path.exists() {
-            debug!("Found existing cache: {}", cache_path.display());
-            match Self::read_from_file(&cache_path) {
-                Ok((cache, op_index_bitmap_offset)) => {
-                    debug!("Loaded cache successfully");
-                    debug!("{cache:#?}");
-                    unlock_cache_lock(&lock_file, &lock_path, "shared")?;
-                    return Ok((cache, op_index_bitmap_offset));
-                }
-                Err(e) => {
-                    warn!("Cache file exists but couldn't be read: {e}");
-                    warn!("Regenerating cache...");
-                }
+        match Self::open_checked(&cache_path, &layout) {
+            Ok(Checked::Verified(cache, cache_file)) => {
+                debug!("Loaded cache successfully");
+                debug!("{cache:#?}");
+                unlock_cache_lock(&lock_file, &lock_path, "shared")?;
+                return Ok((*cache, cache_file));
             }
-        } else {
-            debug!("Cache not found, generating from HDT file...");
+            Ok(Checked::NoFingerprint(_)) => {
+                info!("Cache {} predates cache fingerprints; trying to rebuild it", cache_path.display());
+            }
+            Err(HybridCacheError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                debug!("Cache not found, generating from HDT file...");
+            }
+            Err(e) => warn!("Cannot use cache {}: {e}; regenerating it", cache_path.display()),
         }
 
         unlock_cache_lock(&lock_file, &lock_path, "shared")?;
@@ -365,18 +654,48 @@ impl HybridCache {
 
         // Re-check after acquiring the exclusive lock — another process may
         // have generated the cache while we were waiting.
-        if cache_path.exists() {
-            debug!("Re-checking cache after acquiring exclusive lock");
-            if let Ok((cache, op_index_bitmap_offset)) = Self::read_from_file(&cache_path) {
-                unlock_cache_lock(&lock_file, &lock_path, "exclusive")?;
-                return Ok((cache, op_index_bitmap_offset));
-            }
-            warn!("Cache remained unreadable under exclusive lock; regenerating...");
-        }
-
-        let generated = Self::write_cache_from_hdt_file(hdt_path);
+        let result = match Self::open_checked(&cache_path, &layout) {
+            Ok(Checked::Verified(cache, cache_file)) => Ok((*cache, cache_file)),
+            Ok(Checked::NoFingerprint(cache_file)) => Self::rebuild_or_keep(hdt_path, cache_file, &layout),
+            Err(_) => Self::write_cache(hdt_path),
+        };
         unlock_cache_lock(&lock_file, &lock_path, "exclusive")?;
-        generated
+        result
+    }
+
+    /// Opens the cache at `cache_path` and checks it against `layout`,
+    /// reading it in full only if its control information matches.
+    fn open_checked(cache_path: &Path, layout: &HdtLayout) -> HybridCacheResult<Checked> {
+        let mut cache_file = File::open(cache_path)?;
+        let control_info = ControlInfo::read(&mut BufReader::new(&cache_file))?;
+        if !check_control_info(&control_info, layout)? {
+            return Ok(Checked::NoFingerprint(cache_file));
+        }
+        cache_file.rewind()?;
+        let cache = Self::read_from_reader(&mut BufReader::new(&cache_file))?;
+        cache.check(layout)?;
+        Ok(Checked::Verified(Box::new(cache), cache_file))
+    }
+
+    /// Replaces a cache written before fingerprints were added. Where no new
+    /// cache can be written, as on a read-only mount, keeps the old one if
+    /// its offsets match the HDT file: its contents can't be checked, but
+    /// failing instead would leave such a file with no cache at all.
+    fn rebuild_or_keep(
+        hdt_path: &Path, mut old_file: File, layout: &HdtLayout,
+    ) -> HybridCacheResult<(Self, File)> {
+        let error = match Self::write_cache(hdt_path) {
+            Ok(rebuilt) => return Ok(rebuilt),
+            Err(error) => error,
+        };
+        old_file.rewind()?;
+        let cache = Self::read_from_reader(&mut BufReader::new(&old_file))?;
+        cache.check(layout)?;
+        info!(
+            "Cannot rebuild the cache for {} ({error}); using the existing one, which has no fingerprint to check",
+            hdt_path.display()
+        );
+        Ok((cache, old_file))
     }
 
     /// Get the cache file path for a given HDT file
@@ -394,76 +713,66 @@ impl HybridCache {
         cache_path
     }
 
+    /// Builds the cache for the HDT file at `hdt_path` and writes it next to
+    /// that file, replacing any cache already there. Returns the cache and
+    /// the offset in the cache file where the OpIndex bitmap begins.
     pub fn write_cache_from_hdt_file(hdt_path: &Path) -> HybridCacheResult<(Self, u64)> {
+        let (cache, _cache_file) = Self::write_cache(hdt_path)?;
+        let op_index_bitmap_offset = cache.op_index_bitmap_offset;
+        Ok((cache, op_index_bitmap_offset))
+    }
+
+    /// [`Self::write_cache_from_hdt_file`], but returns the new cache file in
+    /// place of the op-index offset.
+    fn write_cache(hdt_path: &Path) -> HybridCacheResult<(Self, File)> {
         use crate::containers::ControlType;
         use std::collections::BTreeMap;
         use std::io::Seek;
 
         let mut reader = std::io::BufReader::new(std::fs::File::open(hdt_path)?);
-        // Read control info (global header)
-        ControlInfo::read(&mut reader)?;
-
-        // Read header and get its size
-        let header = Header::read(&mut reader)?;
-        let header_size = header.length as u64;
-
-        // Track dictionary offset (before control info)
-        let dictionary_offset = reader.stream_position()?;
-
-        // Read dictionary control info
-        let _ = ControlInfo::read(&mut reader)?;
-
-        // Track offsets for each dictionary section. We only need the
-        // stream positions — the section data is not used during cache
-        // generation. Skipping avoids allocating ~1.5 GB for the largest
-        // section and saves the CRC32 computation over that data.
-        let dict_shared_offset = reader.stream_position()?;
-        skip_dict_section(&mut reader)?;
-
-        let dict_subjects_offset = reader.stream_position()?;
-        skip_dict_section(&mut reader)?;
-
-        let dict_predicates_offset = reader.stream_position()?;
-        skip_dict_section(&mut reader)?;
-
-        let dict_objects_offset = reader.stream_position()?;
-        skip_dict_section(&mut reader)?;
-
-        // Track triples section offset
-        let triples_offset = reader.stream_position()?;
-
-        // Read triples control info
-        let triples_ci = ControlInfo::read(&mut reader)?;
-
-        // Track bitmap_y offset BEFORE reading it
-        let bitmap_y_offset = reader.stream_position()?;
-        let bitmap_y = Bitmap::read(&mut reader)?;
-
-        // Track bitmap_z offset BEFORE reading it
-        let bitmap_z_offset = reader.stream_position()?;
-        let bitmap_z = Bitmap::read(&mut reader)?;
-
-        // read sequences
-        let sequence_y = Sequence::read(&mut reader)?;
-
-        // Track sequence_z offset BEFORE reading it
-        let sequence_z_offset = reader.stream_position()?;
-        let sequence_z = Sequence::read(&mut reader)?;
-
-        let order_value = triples_ci.get("order").ok_or(HybridCacheError::MissingProperty("order"))?;
-        let order_num = order_value
-            .parse::<u32>()
-            .map_err(|_| HybridCacheError::InvalidProperty { key: "order", value: order_value.clone() })?;
-        let order = Order::try_from(order_num)
-            .map_err(|_| HybridCacheError::InvalidProperty { key: "order", value: order_value })?;
-        let adjlist_z = AdjList::new(sequence_z, bitmap_z);
+        // Scan through the handle the cache is built from, so the fingerprint
+        // describes the bytes read even if the file is replaced meanwhile.
+        let layout = HdtLayout::scan(&mut reader)?;
 
         // QWT library panics on empty data, so skip cache for empty HDT files.
-        if adjlist_z.is_empty() {
+        if layout.num_triples == 0 {
             return Err(HybridCacheError::EmptyHdt);
         }
 
-        let triples_bitmap = TriplesBitmap::new(order, &sequence_y, bitmap_y, adjlist_z);
+        // Building the cache is the expensive part, so check first that it
+        // can be written next to the HDT file: a read-only mount, for one,
+        // can't take it.
+        let cache_path = Self::get_cache_path(hdt_path);
+        let cache_dir = cache_path.parent().unwrap_or_else(|| Path::new("."));
+        tempfile::tempfile_in(cache_dir)
+            .map_err(|source| HybridCacheError::Unwritable { dir: cache_dir.display().to_string(), source })?;
+
+        let HdtLayout {
+            header_size,
+            dictionary_offset,
+            dict_shared_offset,
+            dict_subjects_offset,
+            dict_predicates_offset,
+            dict_objects_offset,
+            triples_offset,
+            bitmap_y_offset,
+            bitmap_z_offset,
+            sequence_z_offset,
+            ..
+        } = layout;
+
+        // The triples sections follow each other: bitmap_y, bitmap_z,
+        // sequence_y, sequence_z.
+        reader.seek(std::io::SeekFrom::Start(bitmap_y_offset))?;
+        let bitmap_y = Bitmap::read(&mut reader)?;
+        debug_assert_eq!(reader.stream_position()?, bitmap_z_offset);
+        let bitmap_z = Bitmap::read(&mut reader)?;
+        let sequence_y = Sequence::read(&mut reader)?;
+        debug_assert_eq!(reader.stream_position()?, sequence_z_offset);
+        let sequence_z = Sequence::read(&mut reader)?;
+        let adjlist_z = AdjList::new(sequence_z, bitmap_z);
+
+        let triples_bitmap = TriplesBitmap::new(layout.order.clone(), &sequence_y, bitmap_y, adjlist_z);
         drop(sequence_y); // ~156 MB freed; not referenced again after wavelet build
 
         // Prepare a temporary cache file in the same directory, then atomically
@@ -471,8 +780,6 @@ impl HybridCache {
         // ensures readers (which may have the cache mmaped) never see a partial
         // file: a fresh inode appears under the final name, leaving any stale
         // mapping pointing at the old inode until it is dropped.
-        let cache_path = Self::get_cache_path(hdt_path);
-        let cache_dir = cache_path.parent().unwrap_or_else(|| Path::new("."));
         let mut tmp_cache = tempfile::NamedTempFile::new_in(cache_dir)?;
         let tmp_cache_path = tmp_cache.path().to_path_buf();
         let mut writer = BufWriter::new(tmp_cache.as_file_mut());
@@ -482,6 +789,7 @@ impl HybridCache {
         properties.insert("order".to_owned(), (triples_bitmap.order.clone() as u8).to_string());
         properties.insert("numTriples".to_owned(), triples_bitmap.adjlist_z.len().to_string());
         properties.insert("headerSize".to_owned(), header_size.to_string());
+        properties.insert(FINGERPRINT_KEY.to_owned(), layout.fingerprint_hex());
         let control_info =
             ControlInfo { control_type: ControlType::Index, format: CACHE_FORMAT.to_owned(), properties };
 
@@ -562,11 +870,6 @@ impl HybridCache {
         triples_bitmap.op_index.bitmap.inner().write(&mut writer)?;
         triples_bitmap.op_index.sequence.inner().write(&mut writer)?;
 
-        // The second tuple element returned from `write_cache_from_hdt_file`
-        // is the op_index_bitmap offset, so the caller can construct the
-        // MmapBitmap view over the op-index without re-reading the cache.
-        let op_index_offset = op_index_bitmap_offset;
-
         writer.flush()?;
         // Make sure every byte hits the disk before we swing the rename.
         // Without sync_all() a crash between rename and journal commit could
@@ -575,7 +878,7 @@ impl HybridCache {
         tmp_cache.as_file().sync_all()?;
 
         // Atomic publish: persist the temp file onto the final cache path.
-        tmp_cache.persist(&cache_path).map_err(|error| HybridCacheError::Rename {
+        let cache_file = tmp_cache.persist(&cache_path).map_err(|error| HybridCacheError::Rename {
             tmp: tmp_cache_path.display().to_string(),
             final_path: cache_path.display().to_string(),
             source: error.error,
@@ -602,7 +905,7 @@ impl HybridCache {
 
         debug!("Cache generated and saved to: {}", cache_path.display());
         debug!("{cache:#?}");
-        Ok((cache, op_index_offset))
+        Ok((cache, cache_file))
     }
 
     /// Read cache from file, returning the cache structure and the offset to the OpIndex data
@@ -612,29 +915,23 @@ impl HybridCache {
     /// - `HybridCache`: The loaded cache with in-memory structures (wavelet_y only)
     /// - `u64`: File offset in the cache file where the OpIndex data begins (bitmap then sequence).
     ///   Callers can use this offset to construct both bitmap and sequence accessors.
+    ///
+    /// The cache is not checked against any HDT file; [`Self::from_hdt_path`] does that.
     pub fn read_from_file<P: AsRef<Path>>(path: P) -> HybridCacheResult<(Self, u64)> {
-        use crate::containers::ControlType;
-        let file = File::open(path)?;
-        let mut reader = BufReader::new(file);
+        let cache = Self::read_from_reader(&mut BufReader::new(File::open(path)?))?;
+        let op_index_bitmap_offset = cache.op_index_bitmap_offset;
+        Ok((cache, op_index_bitmap_offset))
+    }
 
+    /// Reads a cache from the start of `reader`, without checking it against
+    /// any HDT file.
+    fn read_from_reader<R: BufRead>(reader: &mut R) -> HybridCacheResult<Self> {
         // Read and verify ControlInfo
-        let control_info = ControlInfo::read(&mut reader)?;
-
-        // Verify it's an Index type
-        if control_info.control_type != ControlType::Index {
-            return Err(HybridCacheError::InvalidControlType { found: control_info.control_type });
-        }
-
-        // Verify format
-        if control_info.format != CACHE_FORMAT {
-            return Err(HybridCacheError::UnsupportedFormat {
-                expected: CACHE_FORMAT.to_owned(),
-                found: control_info.format,
-            });
-        }
+        let control_info = ControlInfo::read(reader)?;
+        check_kind(&control_info)?;
 
         // Read wavelet_y using bincode
-        let wavelet_y: WT = bincode::serde::decode_from_std_read(&mut reader, bincode::config::standard())?;
+        let wavelet_y: WT = bincode::serde::decode_from_std_read(reader, bincode::config::standard())?;
 
         // Read HDT file offsets
         let mut bitmap_y_offset_bytes = [0u8; 8];
@@ -704,16 +1001,321 @@ impl HybridCache {
             op_index_bitmap_offset,
         };
 
-        Ok((cache, op_index_bitmap_offset))
+        Ok(cache)
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::Hdt;
     use std::sync::{Arc, Barrier};
     use std::thread;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    /// A cache for `tests/resources/snikmeta.hdt` as written before
+    /// fingerprints were added (by commit 919c725).
+    const CACHE_WITHOUT_FINGERPRINT: &str = "tests/resources/snikmeta.v5-cache-without-fingerprint";
+
+    /// A uniquely named temporary directory, removed on drop.
+    pub(crate) struct TestDir(PathBuf);
+
+    impl TestDir {
+        pub(crate) fn new(test_name: &str) -> Self {
+            let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+            let dir = std::env::temp_dir()
+                .join(format!("hdt-hybrid-cache-test-{test_name}-{}-{unique}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        pub(crate) fn path(&self, file_name: &str) -> PathBuf {
+            self.0.join(file_name)
+        }
+
+        /// Copies `tests/resources/snikmeta.hdt` into the directory, returning its path there.
+        pub(crate) fn snikmeta(&self) -> PathBuf {
+            let path = self.path("snikmeta.hdt");
+            std::fs::copy("tests/resources/snikmeta.hdt", &path).unwrap();
+            path
+        }
+
+        /// Makes the directory read-only. Returns false, leaving it writable,
+        /// if that doesn't stop this process from writing to it, as happens
+        /// when running as root.
+        #[cfg(unix)]
+        pub(crate) fn make_read_only(&self) -> bool {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o555)).unwrap();
+            if tempfile::tempfile_in(&self.0).is_ok() {
+                self.make_writable();
+                return false;
+            }
+            true
+        }
+
+        #[cfg(unix)]
+        fn make_writable(&self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            #[cfg(unix)]
+            self.make_writable();
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Writes an HDT of `n` triples `<s{i}> <p> <o{(i + shift) % n}>`. For a
+    /// given `n`, every `shift` gives the same dictionary and the same section
+    /// sizes: only the objects of the triples differ.
+    #[cfg(feature = "nt")]
+    fn write_rotated_hdt(path: &Path, n: usize, shift: usize) -> TestResult {
+        let triples = (0..n).map(|i| {
+            [
+                format!("http://example.org/s{i}"),
+                "http://example.org/p".to_owned(),
+                format!("http://example.org/o{}", (i + shift) % n),
+            ]
+        });
+        let hdt = Hdt::from_triples(triples, "http://example.org/dataset")?;
+        let mut writer = BufWriter::new(File::create(path)?);
+        hdt.write(&mut writer)?;
+        writer.flush()?;
+        Ok(())
+    }
+
+    fn sorted<T: Ord>(items: impl Iterator<Item = T>) -> Vec<T> {
+        let mut items: Vec<T> = items.collect();
+        items.sort();
+        items
+    }
+
+    fn fingerprint_in(cache_path: &Path) -> Result<Option<String>, Box<dyn std::error::Error>> {
+        Ok(HybridCache::read_from_file(cache_path)?.0.control_info.get(FINGERPRINT_KEY))
+    }
+
+    /// The scan must find each section exactly where the regular readers do.
+    #[test]
+    fn scan_finds_every_section() -> TestResult {
+        use std::io::SeekFrom;
+        crate::tests::init();
+        let path = Path::new("tests/resources/snikmeta.hdt");
+        let layout = HdtLayout::scan_path(path)?;
+        let mut reader = BufReader::new(File::open(path)?);
+
+        ControlInfo::read(&mut reader)?;
+        let header = crate::header::Header::read(&mut reader)?;
+        assert_eq!(header.length as u64, layout.header_size);
+        assert_eq!(reader.stream_position()?, layout.dictionary_offset);
+        ControlInfo::read(&mut reader)?;
+        for (offset, next) in [
+            (layout.dict_shared_offset, layout.dict_subjects_offset),
+            (layout.dict_subjects_offset, layout.dict_predicates_offset),
+            (layout.dict_predicates_offset, layout.dict_objects_offset),
+            (layout.dict_objects_offset, layout.triples_offset),
+        ] {
+            assert_eq!(reader.stream_position()?, offset);
+            crate::DictSectPFC::read(&mut reader)?.join().unwrap()?;
+            assert_eq!(reader.stream_position()?, next);
+        }
+        assert_eq!(read_order(&ControlInfo::read(&mut reader)?)?, layout.order);
+        assert_eq!(reader.stream_position()?, layout.bitmap_y_offset);
+        Bitmap::read(&mut reader)?;
+        assert_eq!(reader.stream_position()?, layout.bitmap_z_offset);
+        Bitmap::read(&mut reader)?;
+        Sequence::read(&mut reader)?;
+        assert_eq!(reader.stream_position()?, layout.sequence_z_offset);
+        assert_eq!(Sequence::read(&mut reader)?.entries, layout.num_triples);
+        assert_eq!(layout.num_triples, 328);
+        assert_eq!(reader.stream_position()?, reader.seek(SeekFrom::End(0))?, "the scan should cover the file");
+
+        // The same bytes scan the same through any reader, and the offsets
+        // agree with those the previous version recorded in its cache.
+        let bytes = std::fs::read(path)?;
+        assert_eq!(HdtLayout::scan(&mut std::io::Cursor::new(&bytes[..]))?, layout);
+        let (cache, _) = HybridCache::read_from_file(CACHE_WITHOUT_FINGERPRINT)?;
+        cache.check(&layout)?;
+        Ok(())
+    }
+
+    /// A cache that matches its HDT file is used as is, not rebuilt.
+    #[test]
+    fn valid_cache_is_not_rebuilt() -> TestResult {
+        crate::tests::init();
+        let dir = TestDir::new("valid");
+        let hdt_path = dir.snikmeta();
+        let cache_path = HybridCache::get_cache_path(&hdt_path);
+
+        HybridCache::from_hdt_path(&hdt_path)?;
+        let layout = HdtLayout::scan_path(&hdt_path)?;
+        assert_eq!(fingerprint_in(&cache_path)?, Some(layout.fingerprint_hex()));
+        let written = std::fs::metadata(&cache_path)?.modified()?;
+
+        HybridCache::from_hdt_path(&hdt_path)?;
+        assert_eq!(Hdt::new_hybrid_cache(&hdt_path)?.triples_all().count(), 328);
+        assert_eq!(Hdt::read_from_path(&hdt_path)?.triples_all().count(), 328);
+        assert_eq!(
+            std::fs::metadata(&cache_path)?.modified()?,
+            written,
+            "the cache should not have been rewritten"
+        );
+        Ok(())
+    }
+
+    /// Replaces the HDT file under a cache with another file and checks that
+    /// both loaders answer from the new file, and that the cache was rebuilt
+    /// for it.
+    #[cfg(feature = "nt")]
+    fn check_cache_follows_replaced_hdt(original_n: usize, replacement_n: usize) -> TestResult {
+        crate::tests::init();
+        let dir = TestDir::new("replaced");
+        let hdt_path = dir.path("data.hdt");
+        let replacement = dir.path("replacement.hdt");
+        write_rotated_hdt(&hdt_path, original_n, 1)?;
+        write_rotated_hdt(&replacement, replacement_n, 2)?;
+        let replacement_layout = HdtLayout::scan_path(&replacement)?;
+        let expected = Hdt::read(BufReader::new(File::open(&replacement)?))?;
+
+        // Build the cache for the original file, then swap the file.
+        drop(Hdt::new_hybrid_cache(&hdt_path)?);
+        std::fs::rename(&replacement, &hdt_path)?;
+
+        let hybrid = Hdt::new_hybrid_cache(&hdt_path)?;
+        let in_memory = Hdt::read_from_path(&hdt_path)?;
+        assert_eq!(sorted(hybrid.triples_all()), sorted(expected.triples_all()));
+        assert_eq!(sorted(in_memory.triples_all()), sorted(expected.triples_all()));
+        // Queries by object are answered from the op-index in the cache.
+        for j in 0..replacement_n {
+            let object = format!("http://example.org/o{j}");
+            let expected_triples: Vec<_> = expected.triples_with_pattern(None, None, Some(&object)).collect();
+            assert_eq!(
+                hybrid.triples_with_pattern(None, None, Some(&object)).collect::<Vec<_>>(),
+                expected_triples
+            );
+            assert_eq!(
+                in_memory.triples_with_pattern(None, None, Some(&object)).collect::<Vec<_>>(),
+                expected_triples
+            );
+        }
+        let cache_path = HybridCache::get_cache_path(&hdt_path);
+        assert_eq!(fingerprint_in(&cache_path)?, Some(replacement_layout.fingerprint_hex()));
+        Ok(())
+    }
+
+    /// Without the fingerprint, the hybrid loader answered from the previous
+    /// file's op-index: same layout, wrong objects.
+    #[cfg(feature = "nt")]
+    #[test]
+    fn cache_follows_hdt_replaced_with_same_layout() -> TestResult {
+        let dir = TestDir::new("same-layout");
+        let (a, b) = (dir.path("a.hdt"), dir.path("b.hdt"));
+        write_rotated_hdt(&a, 200, 1)?;
+        write_rotated_hdt(&b, 200, 2)?;
+        let (a, b) = (HdtLayout::scan_path(&a)?, HdtLayout::scan_path(&b)?);
+        assert_ne!(a.fingerprint, b.fingerprint);
+        assert_eq!(HdtLayout { fingerprint: 0, ..a }, HdtLayout { fingerprint: 0, ..b }, "layouts should match");
+        check_cache_follows_replaced_hdt(200, 200)
+    }
+
+    /// Without the layout check, loading failed on reading sections at the
+    /// previous file's offsets.
+    #[cfg(feature = "nt")]
+    #[test]
+    fn cache_follows_hdt_replaced_with_different_layout() -> TestResult {
+        check_cache_follows_replaced_hdt(200, 300)
+    }
+
+    #[test]
+    fn cache_without_fingerprint_is_rebuilt() -> TestResult {
+        crate::tests::init();
+        let dir = TestDir::new("upgrade");
+        let hdt_path = dir.snikmeta();
+        let cache_path = HybridCache::get_cache_path(&hdt_path);
+        std::fs::copy(CACHE_WITHOUT_FINGERPRINT, &cache_path)?;
+
+        HybridCache::from_hdt_path(&hdt_path)?;
+        assert_eq!(fingerprint_in(&cache_path)?, Some(HdtLayout::scan_path(&hdt_path)?.fingerprint_hex()));
+        assert_eq!(Hdt::new_hybrid_cache(&hdt_path)?.triples_all().count(), 328);
+        Ok(())
+    }
+
+    /// Where a cache without a fingerprint can't be replaced, it is used as
+    /// long as its layout matches.
+    #[cfg(unix)]
+    #[test]
+    fn cache_without_fingerprint_is_kept_when_read_only() -> TestResult {
+        crate::tests::init();
+        let dir = TestDir::new("keep");
+        let hdt_path = dir.snikmeta();
+        let cache_path = HybridCache::get_cache_path(&hdt_path);
+        std::fs::copy(CACHE_WITHOUT_FINGERPRINT, &cache_path)?;
+        if !dir.make_read_only() {
+            return Ok(()); // running as root: the directory can't be made read-only
+        }
+
+        HybridCache::from_hdt_path(&hdt_path)?;
+        let hybrid = Hdt::new_hybrid_cache(&hdt_path)?;
+        assert_eq!(sorted(hybrid.triples_all()), sorted(crate::hdt::tests::snikmeta()?.triples_all()));
+        assert_eq!(std::fs::read(&cache_path)?, std::fs::read(CACHE_WITHOUT_FINGERPRINT)?);
+        Ok(())
+    }
+
+    /// Without a cache, and with no way to write one, the hybrid loader fails
+    /// with a cache error while the in-memory loader reads the file without.
+    #[cfg(unix)]
+    #[test]
+    fn read_only_directory_without_cache() -> TestResult {
+        crate::tests::init();
+        let dir = TestDir::new("read-only");
+        let hdt_path = dir.snikmeta();
+        if !dir.make_read_only() {
+            return Ok(()); // running as root: the directory can't be made read-only
+        }
+
+        assert!(matches!(HybridCache::from_hdt_path(&hdt_path), Err(HybridCacheError::Unwritable { .. })));
+        assert!(matches!(
+            Hdt::new_hybrid_cache(&hdt_path),
+            Err(crate::hdt::Error::Cache(HybridCacheError::Unwritable { .. }))
+        ));
+        assert_eq!(Hdt::read_from_path(&hdt_path)?.triples_all().count(), 328);
+        Ok(())
+    }
+
+    /// A stale cache that can't be rebuilt leaves the hybrid loader failing
+    /// with a cache error, and the in-memory loader reading the file without.
+    #[cfg(all(unix, feature = "nt"))]
+    #[test]
+    fn stale_cache_in_read_only_directory() -> TestResult {
+        crate::tests::init();
+        let dir = TestDir::new("stale-read-only");
+        let hdt_path = dir.path("data.hdt");
+        let replacement = dir.path("replacement.hdt");
+        write_rotated_hdt(&hdt_path, 200, 1)?;
+        write_rotated_hdt(&replacement, 200, 2)?;
+        HybridCache::from_hdt_path(&hdt_path)?;
+        std::fs::rename(&replacement, &hdt_path)?;
+        if !dir.make_read_only() {
+            return Ok(()); // running as root: the directory can't be made read-only
+        }
+
+        assert!(matches!(
+            Hdt::new_hybrid_cache(&hdt_path),
+            Err(crate::hdt::Error::Cache(HybridCacheError::Unwritable { .. }))
+        ));
+        let expected = Hdt::read(BufReader::new(File::open(&hdt_path)?))?;
+        let object = "http://example.org/o7";
+        assert_eq!(
+            Hdt::read_from_path(&hdt_path)?.triples_with_pattern(None, None, Some(object)).collect::<Vec<_>>(),
+            expected.triples_with_pattern(None, None, Some(object)).collect::<Vec<_>>()
+        );
+        Ok(())
+    }
 
     /// Copy the snikmeta test HDT into a temp directory keyed on the test
     /// name and current pid+timestamp so that concurrent tests cannot

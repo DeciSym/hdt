@@ -8,9 +8,10 @@
 //! shares mapped pages across processes and avoids reparsing dictionaries on
 //! every load, but it cannot be built for every HDT file — most notably,
 //! files that contain zero triples cannot have a wavelet-tree based op-index
-//! (the underlying QWT library panics on empty data). For those cases
-//! [`HdtAny::open`] transparently falls back to the in-memory variant so the
-//! caller doesn't have to handle the asymmetry.
+//! (the underlying QWT library panics on empty data), and a file in a
+//! read-only directory without a usable cache can't get one. For those cases
+//! [`HdtAny::open_with_threshold`] transparently falls back to the in-memory
+//! variant so the caller doesn't have to handle the asymmetry.
 //!
 //! Prototype scope: this exposes the small subset of the [`HdtGeneric`] query
 //! surface that consumers like the `de` SPARQL evaluator need today — header
@@ -27,10 +28,22 @@ use std::sync::Arc;
 use crate::four_sect_dict::{ExtractError, IdKind};
 use crate::hdt::{Cardinality, Error, Hdt, HdtHybrid};
 use crate::header::Header;
-use crate::triples::hybrid_cache::HybridCacheError;
 use crate::triples::{Id, TripleId};
 
 type StringTriple = [Arc<str>; 3];
+
+/// Formats `e` followed by its chain of sources, which for an
+/// [`Error::Cache`] holds what actually went wrong.
+fn error_chain(e: &dyn std::error::Error) -> String {
+    let mut message = e.to_string();
+    let mut source = e.source();
+    while let Some(cause) = source {
+        message.push_str(": ");
+        message.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    message
+}
 
 /// Default file-size threshold (in bytes) below which
 /// [`HdtAny::open_with_threshold`] skips the hybrid backend and loads the
@@ -41,15 +54,16 @@ pub const DEFAULT_SMALL_FILE_THRESHOLD: usize = 1 << 20;
 
 /// Either flavor of an HDT graph loaded from a file.
 ///
-/// Construct with [`HdtAny::open`]. The variant chosen depends on whether
+/// Construct with [`HdtAny::open_with_threshold`]. The variant chosen depends on whether
 /// the file admits a hybrid cache; callers that don't care about the backend
 /// should treat this type as opaque and use the forwarded query methods.
 #[derive(Debug)]
 pub enum HdtAny {
     /// Hybrid (mmap + cache) representation. Preferred for non-empty files.
     Hybrid(HdtHybrid),
-    /// Fully in-memory representation. Used as a fallback for files where
-    /// the hybrid cache cannot be created (e.g. zero-triple HDTs).
+    /// Fully in-memory representation. Used for small files, and as a
+    /// fallback for files where the hybrid cache cannot be created or used
+    /// (e.g. zero-triple HDTs).
     InMemory(Hdt),
 }
 
@@ -57,11 +71,13 @@ impl HdtAny {
     /// Load an HDT from `path`, choosing the backend by file size.
     ///
     /// Files smaller than `threshold` bytes are loaded fully in memory via
-    /// [`Hdt::read`]; the hybrid cache machinery is bypassed entirely so no
-    /// sidecar cache file is created. Files at or above the threshold try
-    /// the hybrid backend first and fall back to an in-memory load only if
-    /// the hybrid path fails with a recoverable error (currently:
-    /// [`HybridCacheError::EmptyHdt`]). All other errors propagate.
+    /// [`Hdt::read_from_path`], which still reads the sidecar cache (or
+    /// writes it, where it can) for the wavelet tree. Files at or above the
+    /// threshold try the hybrid backend first and fall back to an in-memory
+    /// load if it fails with any cache error ([`Error::Cache`]): a cache that
+    /// can't be read, written or matched to the file, or an empty HDT, which
+    /// can't have one. The in-memory load doesn't need the cache. All other
+    /// errors propagate.
     ///
     /// `threshold = None` uses [`DEFAULT_SMALL_FILE_THRESHOLD`] (1 MiB).
     /// Pass `Some(0)` to force the hybrid path for any non-empty file, or
@@ -88,7 +104,11 @@ impl HdtAny {
         match Hdt::new_hybrid_cache(path) {
             Ok(h) => Ok(Self::Hybrid(h)),
             Err(e) if Self::is_hybrid_recoverable(&e) => {
-                log::warn!("hybrid HDT load not viable for {}, falling back to in-memory: {e}", path.display());
+                log::warn!(
+                    "hybrid HDT load not viable for {}, falling back to in-memory: {}",
+                    path.display(),
+                    error_chain(&e)
+                );
                 Ok(Self::InMemory(Self::read_in_memory(path)?))
             }
             Err(e) => Err(e),
@@ -103,8 +123,11 @@ impl HdtAny {
         Hdt::read_from_path(path)
     }
 
+    /// Whether the in-memory backend can succeed where the hybrid one failed
+    /// with `e`: true for every cache error, since the in-memory backend
+    /// doesn't need the cache.
     const fn is_hybrid_recoverable(e: &Error) -> bool {
-        matches!(e, Error::Cache(HybridCacheError::EmptyHdt))
+        matches!(e, Error::Cache(_))
     }
 
     /// True if this handle is using the hybrid (mmap+cache) backend.
@@ -229,6 +252,26 @@ mod tests {
         // so the default policy should route it to the in-memory backend.
         let any = HdtAny::open_with_threshold(Path::new("tests/resources/snikmeta.hdt"), None)?;
         assert!(!any.is_hybrid(), "small file under default threshold should use in-memory");
+        assert_eq!(any.triples_with_pattern(None, None, None).count(), 328);
+        Ok(())
+    }
+
+    /// A cache error in the hybrid backend, here a missing cache that can't
+    /// be written, falls back to the in-memory backend.
+    #[cfg(unix)]
+    #[test]
+    fn cache_errors_fall_back_to_in_memory() -> Result<(), Error> {
+        use crate::triples::hybrid_cache::HybridCacheError;
+        use crate::triples::hybrid_cache::tests::TestDir;
+        init();
+        let dir = TestDir::new("hdt-any-read-only");
+        let path = dir.snikmeta();
+        if !dir.make_read_only() {
+            return Ok(()); // running as root: the directory can't be made read-only
+        }
+        assert!(matches!(Hdt::new_hybrid_cache(&path), Err(Error::Cache(HybridCacheError::Unwritable { .. }))));
+        let any = HdtAny::open_with_threshold(&path, Some(0))?;
+        assert!(!any.is_hybrid(), "a cache error should fall back to in-memory");
         assert_eq!(any.triples_with_pattern(None, None, None).count(), 328);
         Ok(())
     }

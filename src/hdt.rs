@@ -542,13 +542,14 @@ impl Hdt {
     #[cfg(feature = "cache")]
     pub fn read_from_path(f: &std::path::Path) -> Result<Self> {
         use crate::containers::{Bitmap, Sequence};
+        use crate::triples::hybrid_cache::HdtLayout;
         use crate::triples::{HybridCache, TriplesBitmap};
         use log::warn;
         use std::io::{Seek, SeekFrom};
 
-        // Try to load or create cache. `HybridCache::from_hdt_path` now also
-        // verifies the cache's stored HDT file size/mtime against the current
-        // file, so a stale cache is rejected and regenerated transparently.
+        // Try to load or create cache. `HybridCache::from_hdt_path` checks an
+        // existing cache against the HDT file (section offsets and a
+        // fingerprint of the contents) and rebuilds it if they don't match.
         let (cache, _op_index_offset) = match HybridCache::from_hdt_path(f) {
             Ok(result) => result,
             Err(e) => {
@@ -561,6 +562,16 @@ impl Hdt {
         // contains byte offsets for the remaining sections.
         let source = std::fs::File::open(f)?;
         let mut reader = std::io::BufReader::new(source);
+
+        // The file at `f` may have been replaced since the cache was checked
+        // against it, so check again against the file just opened, and read
+        // that file without the cache if they no longer match.
+        if let Err(e) = HdtLayout::scan(&mut reader).and_then(|layout| cache.check(&layout)) {
+            warn!("Cache does not match {}, falling back to standard read: {e}", f.display());
+            reader.rewind()?;
+            return Self::read(reader);
+        }
+        reader.rewind()?;
 
         // Read and skip global control info
         ControlInfo::read(&mut reader)?;
@@ -617,22 +628,31 @@ impl Hdt {
     /// ```
     #[cfg(feature = "cache")]
     pub fn new_hybrid_cache(hdt_path: &Path) -> Result<HdtHybrid> {
-        // Load the HybridCache (or create it). The returned offset is
-        // `cache.op_index_bitmap_offset` — still returned for back-compat
-        // even though it's also present on the cache struct now.
-        let (cache, op_index_bitmap_offset) = HybridCache::from_hdt_path(hdt_path)?;
-        let cache_path = HybridCache::get_cache_path(hdt_path);
+        use crate::triples::hybrid_cache::HdtLayout;
+
+        // Load the HybridCache (or create it), along with the cache file it
+        // was read from or written to.
+        let (cache, cache_file) = HybridCache::load_or_create(hdt_path)?;
+        let op_index_bitmap_offset = cache.op_index_bitmap_offset;
 
         // Mmap the HDT file once. Every accessor that views the HDT file
         // shares this single Arc<Mmap>.
         let hdt_file = File::open(hdt_path)?;
         let hdt_mmap: Arc<memmap2::Mmap> = Arc::new(unsafe { memmap2::Mmap::map(&hdt_file)? });
 
-        // Mmap the cache file once. Every accessor that views the cache
-        // file shares this single Arc<Mmap>: the three rank indices, the
-        // op-index bitmap, and the op-index sequence.
-        let cache_file = File::open(&cache_path)?;
-        let cache_mmap: Arc<memmap2::Mmap> = Arc::new(unsafe { memmap2::Mmap::map(&cache_file)? });
+        // The cache was checked against the file at `hdt_path`, which may
+        // have been replaced since: check it against the bytes just mapped.
+        cache.check(&HdtLayout::scan(&mut std::io::Cursor::new(&hdt_mmap[..]))?)?;
+
+        // Mmap the cache file once, through the handle the cache was read
+        // from, so the mapping holds that cache even if it has been replaced
+        // on disk since. Every accessor that views the cache file shares this
+        // single Arc<Mmap>: the three rank indices, the op-index bitmap, and
+        // the op-index sequence. Errors from here on that involve the cache
+        // file are cache errors, so that `HdtAny` can fall back to loading
+        // the HDT file without it.
+        let cache_mmap: Arc<memmap2::Mmap> =
+            Arc::new(unsafe { memmap2::Mmap::map(&cache_file) }.map_err(HybridCacheError::Io)?);
 
         // Read header by walking a Cursor over the start of the HDT mmap.
         // We never need to seek the file again — every other section is
@@ -660,13 +680,15 @@ impl Hdt {
             cache.bitmap_z_offset,
             Arc::clone(&cache_mmap),
             cache.bitmap_z_rank_index_offset,
-        )?;
+        )
+        .map_err(HybridCacheError::Io)?;
         let bitmap_y = MmapBitmap::from_mmap_with_rank_index(
             Arc::clone(&hdt_mmap),
             cache.bitmap_y_offset,
             Arc::clone(&cache_mmap),
             cache.bitmap_y_rank_index_offset,
-        )?;
+        )
+        .map_err(HybridCacheError::Io)?;
         let adjlist_z = AdjListGeneric::new(sequence_z, bitmap_z);
 
         // The op-index bitmap lives in the cache file; its rank index also
@@ -676,14 +698,16 @@ impl Hdt {
             op_index_bitmap_offset,
             Arc::clone(&cache_mmap),
             cache.op_index_bitmap_rank_index_offset,
-        )?;
+        )
+        .map_err(HybridCacheError::Io)?;
         let op_index_sequence_offset = op_index_bitmap_offset + op_index_bitmap.serialized_size_bytes() as u64;
-        let op_index_sequence = MmapSequence::from_mmap(cache_mmap, op_index_sequence_offset)?;
+        let op_index_sequence =
+            MmapSequence::from_mmap(cache_mmap, op_index_sequence_offset).map_err(HybridCacheError::Io)?;
         let op_index = OpIndexGeneric::new(op_index_sequence, op_index_bitmap);
 
         let order = cache.order()?;
-        let triples =
-            TriplesBitmapGeneric::from_components(order, bitmap_y, adjlist_z, op_index, cache.wavelet_y)?;
+        let triples = TriplesBitmapGeneric::from_components(order, bitmap_y, adjlist_z, op_index, cache.wavelet_y)
+            .map_err(HybridCacheError::Triples)?;
 
         let hdt = HdtHybrid { header, dict, triples, predicate_counts: OnceLock::new() };
         debug!("HDT Hybrid size in memory {}, details:", ByteSize(hdt.size_in_bytes() as u64));
