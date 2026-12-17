@@ -621,6 +621,14 @@ impl Hdt {
     /// # Returns
     /// Returns an `HdtHybrid` instance, or an error if cache creation/loading fails.
     ///
+    /// # Errors
+    /// Every failure caused by the cache file is returned as [`Error::Cache`]:
+    /// a cache file that can't be read, written or matched to the HDT file, or
+    /// an HDT file without triples, which can't have one. [`Hdt::read_from_path`]
+    /// doesn't need a usable cache file, so callers can fall back to it on
+    /// these errors. Errors that aren't [`Error::Cache`] come from reading the
+    /// HDT file itself.
+    ///
     /// # Example
     /// ```no_run
     /// use std::path::Path;
@@ -649,8 +657,8 @@ impl Hdt {
         // on disk since. Every accessor that views the cache file shares this
         // single Arc<Mmap>: the three rank indices, the op-index bitmap, and
         // the op-index sequence. Errors from here on that involve the cache
-        // file are cache errors, so that `HdtAny` can fall back to loading
-        // the HDT file without it.
+        // file are cache errors, as the documentation of this function
+        // promises, so that callers can load the HDT file without it.
         let cache_mmap: Arc<memmap2::Mmap> =
             Arc::new(unsafe { memmap2::Mmap::map(&cache_file) }.map_err(HybridCacheError::Io)?);
 
