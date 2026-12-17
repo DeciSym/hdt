@@ -1006,7 +1006,7 @@ impl HybridCache {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
     use crate::Hdt;
     use std::sync::{Arc, Barrier};
@@ -1020,10 +1020,10 @@ pub(crate) mod tests {
     const CACHE_WITHOUT_FINGERPRINT: &str = "tests/resources/snikmeta.v5-cache-without-fingerprint";
 
     /// A uniquely named temporary directory, removed on drop.
-    pub(crate) struct TestDir(PathBuf);
+    struct TestDir(PathBuf);
 
     impl TestDir {
-        pub(crate) fn new(test_name: &str) -> Self {
+        fn new(test_name: &str) -> Self {
             let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
             let dir = std::env::temp_dir()
                 .join(format!("hdt-hybrid-cache-test-{test_name}-{}-{unique}", std::process::id()));
@@ -1031,12 +1031,12 @@ pub(crate) mod tests {
             Self(dir)
         }
 
-        pub(crate) fn path(&self, file_name: &str) -> PathBuf {
+        fn path(&self, file_name: &str) -> PathBuf {
             self.0.join(file_name)
         }
 
         /// Copies `tests/resources/snikmeta.hdt` into the directory, returning its path there.
-        pub(crate) fn snikmeta(&self) -> PathBuf {
+        fn snikmeta(&self) -> PathBuf {
             let path = self.path("snikmeta.hdt");
             std::fs::copy("tests/resources/snikmeta.hdt", &path).unwrap();
             path
@@ -1046,7 +1046,7 @@ pub(crate) mod tests {
         /// if that doesn't stop this process from writing to it, as happens
         /// when running as root.
         #[cfg(unix)]
-        pub(crate) fn make_read_only(&self) -> bool {
+        fn make_read_only(&self) -> bool {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o555)).unwrap();
             if tempfile::tempfile_in(&self.0).is_ok() {
@@ -1284,6 +1284,29 @@ pub(crate) mod tests {
             Err(crate::hdt::Error::Cache(HybridCacheError::Unwritable { .. }))
         ));
         assert_eq!(Hdt::read_from_path(&hdt_path)?.triples_all().count(), 328);
+        Ok(())
+    }
+
+    /// An HDT file without triples can't have a cache: the hybrid loader
+    /// fails with a cache error, and the in-memory loader reads the file
+    /// without one.
+    #[cfg(feature = "nt")]
+    #[test]
+    fn empty_hdt_has_no_hybrid_cache() -> TestResult {
+        crate::tests::init();
+        let dir = TestDir::new("empty");
+        let nt_path = dir.path("empty.nt");
+        std::fs::write(&nt_path, "")?;
+        let hdt_path = dir.path("empty.hdt");
+        let mut writer = BufWriter::new(File::create(&hdt_path)?);
+        Hdt::read_nt(&nt_path)?.write(&mut writer)?;
+        writer.flush()?;
+
+        assert!(matches!(
+            Hdt::new_hybrid_cache(&hdt_path),
+            Err(crate::hdt::Error::Cache(HybridCacheError::EmptyHdt))
+        ));
+        assert_eq!(Hdt::read_from_path(&hdt_path)?.triples_all().count(), 0);
         Ok(())
     }
 

@@ -122,10 +122,6 @@ pub use crate::hdt::HdtBuilder;
 #[cfg(feature = "cache")]
 pub use crate::hdt::HdtHybrid;
 pub use crate::hdt::{Cardinality, Hdt, HdtGeneric};
-#[cfg(feature = "cache")]
-pub mod hdt_any;
-#[cfg(feature = "cache")]
-pub use crate::hdt_any::HdtAny;
 use containers::ControlInfo;
 use dict_sect_pfc::DictSectPFC;
 pub use dict_sect_pfc::{DictSectPfcAccess, MmapDictSectPfc};
