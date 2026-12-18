@@ -461,7 +461,7 @@ enum Checked {
     Verified(Box<HybridCache>, File),
     /// A cache written before fingerprints were added, whose control information matches the HDT
     /// file. It has not been read in full, so its offsets are still unchecked.
-    NoFingerprint(File),
+    NoFingerprint,
 }
 
 /// Cached structures for HybridTripleAccess
@@ -633,7 +633,7 @@ impl HybridCache {
                 unlock_cache_lock(&lock_file, &lock_path, "shared")?;
                 return Ok((*cache, cache_file));
             }
-            Ok(Checked::NoFingerprint(_)) => {
+            Ok(Checked::NoFingerprint) => {
                 info!("Cache {} predates cache fingerprints; trying to rebuild it", cache_path.display());
             }
             Err(HybridCacheError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -656,7 +656,7 @@ impl HybridCache {
         // have generated the cache while we were waiting.
         let result = match Self::open_checked(&cache_path, &layout) {
             Ok(Checked::Verified(cache, cache_file)) => Ok((*cache, cache_file)),
-            Ok(Checked::NoFingerprint(cache_file)) => Self::rebuild_or_keep(hdt_path, cache_file, &layout),
+            Ok(Checked::NoFingerprint) => Self::rebuild_or_keep(hdt_path, &cache_path, &layout),
             Err(_) => Self::write_cache(hdt_path),
         };
         unlock_cache_lock(&lock_file, &lock_path, "exclusive")?;
@@ -669,7 +669,7 @@ impl HybridCache {
         let mut cache_file = File::open(cache_path)?;
         let control_info = ControlInfo::read(&mut BufReader::new(&cache_file))?;
         if !check_control_info(&control_info, layout)? {
-            return Ok(Checked::NoFingerprint(cache_file));
+            return Ok(Checked::NoFingerprint);
         }
         cache_file.rewind()?;
         let cache = Self::read_from_reader(&mut BufReader::new(&cache_file))?;
@@ -681,14 +681,16 @@ impl HybridCache {
     /// cache can be written, as on a read-only mount, keeps the old one if
     /// its offsets match the HDT file: its contents can't be checked, but
     /// failing instead would leave such a file with no cache at all.
-    fn rebuild_or_keep(
-        hdt_path: &Path, mut old_file: File, layout: &HdtLayout,
-    ) -> HybridCacheResult<(Self, File)> {
+    ///
+    /// The old cache is opened only once the rebuild has failed, as Windows
+    /// can't replace a file that is open. The caller's exclusive lock keeps
+    /// other loaders from replacing it in between.
+    fn rebuild_or_keep(hdt_path: &Path, cache_path: &Path, layout: &HdtLayout) -> HybridCacheResult<(Self, File)> {
         let error = match Self::write_cache(hdt_path) {
             Ok(rebuilt) => return Ok(rebuilt),
             Err(error) => error,
         };
-        old_file.rewind()?;
+        let old_file = File::open(cache_path)?;
         let cache = Self::read_from_reader(&mut BufReader::new(&old_file))?;
         cache.check(layout)?;
         info!(
