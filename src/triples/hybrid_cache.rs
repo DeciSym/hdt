@@ -461,9 +461,9 @@ fn stale(what: &str, cached: impl fmt::Display, actual: impl fmt::Display) -> Hy
 enum Checked {
     /// A cache that matches its HDT file, fingerprint included, and the map it was decoded from.
     Verified(Box<HybridCache>, Arc<Mmap>),
-    /// A map of a cache written before fingerprints were added, whose control information matches
-    /// the HDT file. It has not been decoded in full, so its offsets are still unchecked.
-    NoFingerprint(Arc<Mmap>),
+    /// A cache written before fingerprints were added, whose control information matches the HDT
+    /// file. It has not been decoded in full, so its offsets are still unchecked.
+    NoFingerprint,
 }
 
 /// Maps `file`. Like every map of an HDT or cache file in this crate, this
@@ -645,7 +645,7 @@ impl HybridCache {
                 unlock_cache_lock(&lock_file, &lock_path, "shared")?;
                 return Ok((*cache, cache_map));
             }
-            Ok(Checked::NoFingerprint(_)) => {
+            Ok(Checked::NoFingerprint) => {
                 info!("Cache {} predates cache fingerprints; trying to rebuild it", cache_path.display());
             }
             Err(HybridCacheError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -668,7 +668,7 @@ impl HybridCache {
         // have generated the cache while we were waiting.
         let result = match Self::open_checked(&cache_path, layout) {
             Ok(Checked::Verified(cache, cache_map)) => Ok((*cache, cache_map)),
-            Ok(Checked::NoFingerprint(cache_map)) => Self::rebuild_or_keep(hdt_path, cache_map, layout),
+            Ok(Checked::NoFingerprint) => Self::rebuild_or_keep(hdt_path, &cache_path, layout),
             Err(_) => Self::write_cache_and_map(hdt_path),
         };
         unlock_cache_lock(&lock_file, &lock_path, "exclusive")?;
@@ -681,7 +681,7 @@ impl HybridCache {
         let cache_map = map_file(&File::open(cache_path)?)?;
         let control_info = ControlInfo::read(&mut std::io::Cursor::new(&cache_map[..]))?;
         if !check_control_info(&control_info, layout)? {
-            return Ok(Checked::NoFingerprint(cache_map));
+            return Ok(Checked::NoFingerprint);
         }
         let cache = Self::read_from_bytes(&cache_map)?;
         cache.check(layout)?;
@@ -692,13 +692,18 @@ impl HybridCache {
     /// cache can be written, as on a read-only mount, keeps the old one if
     /// its offsets match the HDT file: its contents can't be checked, but
     /// failing instead would leave such a file with no cache at all.
+    ///
+    /// The old cache is mapped only once the rebuild has failed, as Windows
+    /// can't replace a file that is open or mapped. The caller's exclusive
+    /// lock keeps other loaders from replacing it in between.
     fn rebuild_or_keep(
-        hdt_path: &Path, old_map: Arc<Mmap>, layout: &HdtLayout,
+        hdt_path: &Path, cache_path: &Path, layout: &HdtLayout,
     ) -> HybridCacheResult<(Self, Arc<Mmap>)> {
         let error = match Self::write_cache_and_map(hdt_path) {
             Ok(rebuilt) => return Ok(rebuilt),
             Err(error) => error,
         };
+        let old_map = map_file(&File::open(cache_path)?)?;
         let cache = Self::read_from_bytes(&old_map)?;
         cache.check(layout)?;
         info!(
